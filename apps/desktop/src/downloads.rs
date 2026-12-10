@@ -1,7 +1,7 @@
 //! Explicit attachment downloads and media clipboard copies. One job; no credentials, URL logs, or automatic saves.
 use model::Attachment;
 use std::{
-	fs::{self, File, OpenOptions},
+	fs::{self, File, Metadata, OpenOptions},
 	io::Write,
 	path::{Path, PathBuf},
 	sync::{
@@ -459,6 +459,32 @@ pub(crate) fn original_url(attachment: &Attachment) -> Option<url::Url> {
 	.then_some(url)
 }
 
+fn same_destination(before: &Metadata, current: &Metadata) -> bool {
+	if !current.is_file() || before.len() != current.len() {
+		return false;
+	}
+	#[cfg(unix)]
+	{
+		use std::os::unix::fs::MetadataExt;
+		before.dev() == current.dev()
+			&& before.ino() == current.ino()
+			&& before.mtime() == current.mtime()
+			&& before.mtime_nsec() == current.mtime_nsec()
+			&& before.ctime() == current.ctime()
+			&& before.ctime_nsec() == current.ctime_nsec()
+	}
+	#[cfg(windows)]
+	{
+		use std::os::windows::fs::MetadataExt;
+		before.creation_time() == current.creation_time()
+			&& before.last_write_time() == current.last_write_time()
+	}
+	#[cfg(not(any(unix, windows)))]
+	{
+		matches!((before.modified(), current.modified()), (Ok(a), Ok(b)) if a == b)
+	}
+}
+
 struct Partial<'a> {
 	cleanup_failed: &'a AtomicBool,
 	path: PathBuf,
@@ -490,7 +516,7 @@ impl<'a> Partial<'a> {
 	fn commit(
 		mut self,
 		destination: &Path,
-		existed: bool,
+		existing: Option<&Metadata>,
 		cancelled: &AtomicBool,
 	) -> Result<(), &'static str> {
 		self.file
@@ -501,7 +527,12 @@ impl<'a> Partial<'a> {
 		if cancelled.load(Ordering::Acquire) {
 			return Err("Cancelled");
 		}
-		if existed {
+		if let Some(before) = existing {
+			let unchanged = fs::symlink_metadata(destination)
+				.is_ok_and(|current| same_destination(before, &current));
+			if !unchanged {
+				return Err("The selected file changed during download; confirm replacement again");
+			}
 			// Native Save dialog explicitly confirms replacement. Rename never truncates
 			// the old file on an interrupted network transfer.
 			fs::rename(&self.path, destination).map_err(|_| "Could not replace selected file")?;
@@ -584,10 +615,10 @@ async fn download(
 		return Err("Attachment must be nonempty and at most 100 MiB");
 	}
 	let metadata = fs::symlink_metadata(destination);
-	let existed = match metadata {
-		Ok(meta) if meta.is_file() && allow_replace => true,
+	let existing = match metadata {
+		Ok(meta) if meta.is_file() && allow_replace => Some(meta),
 		Ok(_) => return Err("Destination exists or is not a regular file"),
-		Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+		Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
 		Err(_) => return Err("Cannot access save destination"),
 	};
 	if cancelled.load(Ordering::Acquire) {
@@ -692,7 +723,7 @@ async fn download(
 		if cancelled.load(Ordering::Acquire) {
 			return Err("Cancelled");
 		}
-		partial.commit(destination, existed, cancelled)
+		partial.commit(destination, existing.as_ref(), cancelled)
 	}
 	.await;
 	if cleanup_failed.load(Ordering::Acquire) {
@@ -1244,6 +1275,27 @@ mod tests {
 		.unwrap();
 		task.await.unwrap();
 		assert_eq!(fs::read(&destination).unwrap(), replacement);
+		// An edit made after replacement was confirmed remains intact.
+		let edited = b"edited during download";
+		let (url, task) = endpoint(content.clone(), false, false).await;
+		assert_eq!(
+			download(
+				&client,
+				url,
+				&destination,
+				content.len() as u64,
+				true,
+				&cancelled,
+				&wake,
+				&|_| fs::write(&destination, edited).unwrap(),
+			)
+			.await,
+			Err("The selected file changed during download; confirm replacement again")
+		);
+		task.await.unwrap();
+		assert_eq!(fs::read(&destination).unwrap(), edited);
+		assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+		fs::write(&destination, &replacement).unwrap();
 		// Cancellation after partial creation leaves the previous file and no partial sibling.
 		let (url, task) = endpoint(content.clone(), false, false).await;
 		assert_eq!(
